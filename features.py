@@ -4,6 +4,8 @@ Regra: somar totais e dividir uma só vez no fim (nunca médias de médias).
 """
 import pandas as pd
 
+from db import read_df
+
 WINDOW_S = 5
 BLOCK = "15min"
 MIN_KB_ACTIVE_S = 120  # blocos com menos de 2 min de escrita ativa ficam marcados como pouco fiáveis
@@ -24,7 +26,7 @@ BLOCK_COLS = [
 
 
 def build_blocks(conn, tz="Europe/Lisbon") -> pd.DataFrame:
-    w = pd.read_sql_query("SELECT * FROM windows_5s", conn)
+    w = read_df(conn, "SELECT * FROM windows_5s")
     if w.empty:
         return pd.DataFrame(columns=BLOCK_COLS)
 

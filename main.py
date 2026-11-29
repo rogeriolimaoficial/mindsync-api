@@ -1,18 +1,19 @@
 import html
 import json
 import logging
+import re
 import secrets
 import os
-import sqlite3
 from datetime import datetime, timezone
 from typing import List, Optional
 from zoneinfo import ZoneInfo
 
 import pandas as pd
-from fastapi import Depends, FastAPI, Header, HTTPException
+from fastapi import Depends, FastAPI, Header, HTTPException, Request
 from fastapi.responses import FileResponse, HTMLResponse, Response
 from pydantic import BaseModel, Field
 
+from db import IS_PG, get_conn, read_df
 from features import build_blocks
 from pages import CHECKIN_HTML, EXPLORE_HTML
 
@@ -21,7 +22,6 @@ logger = logging.getLogger("mindsync")
 
 app = FastAPI(title="MindSync Simple Hub")
 
-DB_FILE = "mindsync.db"
 XLSX_FILE = "mindsync_dataset.xlsx"
 LISBON_TZ = ZoneInfo("Europe/Lisbon")
 
@@ -117,54 +117,52 @@ class GroundTruthPlaceholder(BaseModel):
 # ==========================================
 # LIGAÇÃO À BASE DE DADOS
 # ==========================================
-def get_conn():
-    conn = sqlite3.connect(DB_FILE, timeout=10)
-    conn.execute("PRAGMA journal_mode=WAL;")
-    return conn
-
 def verify_token(authorization: Optional[str] = Header(None)):
     if authorization != f"Bearer {SECRET_API_TOKEN}":
         raise HTTPException(status_code=401, detail="Token inválido.")
+
+PK = "SERIAL PRIMARY KEY" if IS_PG else "INTEGER PRIMARY KEY AUTOINCREMENT"
+REAL = "DOUBLE PRECISION" if IS_PG else "REAL"
 
 def init_db():
     conn = get_conn()
     cursor = conn.cursor()
     # Uma linha por janela de 5s ativa, com TOTAIS (não médias).
     # UNIQUE evita duplicados quando o tracker reenvia um lote.
-    cursor.execute("""
+    cursor.execute(f"""
         CREATE TABLE IF NOT EXISTS windows_5s (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            id {PK},
             user_id TEXT NOT NULL,
             os_type TEXT,
             window_start TEXT NOT NULL,
             keys INTEGER, backspaces INTEGER, corr_episodes INTEGER,
-            n_iki INTEGER, sum_iki REAL, sumsq_iki REAL, micro_pauses INTEGER,
+            n_iki INTEGER, sum_iki {REAL}, sumsq_iki {REAL}, micro_pauses INTEGER,
             kb_active INTEGER,
-            path_px REAL, disp_px REAL, gesture_s REAL, gestures INTEGER,
+            path_px {REAL}, disp_px {REAL}, gesture_s {REAL}, gestures INTEGER,
             dir_changes INTEGER, clicks INTEGER,
             created_at TEXT,
             UNIQUE(user_id, window_start)
         )
     """)
-    cursor.execute("""
+    cursor.execute(f"""
         CREATE TABLE IF NOT EXISTS daily_biometrics (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            id {PK},
             user_id TEXT,
             recorded_date TEXT,
             device_brand TEXT,
             rhr_bpm INTEGER,
-            hrv_rmssd_ms REAL,
-            total_sleep_min REAL,
-            deep_sleep_min REAL,
-            rem_sleep_min REAL,
-            recovery_score REAL,
+            hrv_rmssd_ms {REAL},
+            total_sleep_min {REAL},
+            deep_sleep_min {REAL},
+            rem_sleep_min {REAL},
+            recovery_score {REAL},
             created_at TEXT,
             UNIQUE(user_id, recorded_date)
         )
     """)
-    cursor.execute("""
+    cursor.execute(f"""
         CREATE TABLE IF NOT EXISTS ground_truth_labels (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            id {PK},
             user_id TEXT,
             timestamp TEXT,
             slot_1 INTEGER,
@@ -183,7 +181,7 @@ init_db()
 def build_dataset(conn) -> pd.DataFrame:
     """Blocos de 15 min (calculados a partir das janelas) + biometria do dia."""
     blocks = build_blocks(conn)
-    bio = pd.read_sql_query("SELECT * FROM daily_biometrics", conn)
+    bio = read_df(conn, "SELECT * FROM daily_biometrics")
     if blocks.empty or bio.empty:
         return blocks
     return blocks.merge(
@@ -223,23 +221,14 @@ def receive_telemetry(payload: TelemetryBatchPayload, _: None = Depends(verify_t
         return {"status": "ignored_idle"}
 
     conn = get_conn()
-    before = conn.total_changes
-    conn.executemany(
-        """
-        INSERT OR IGNORE INTO windows_5s (
-            user_id, os_type, window_start,
-            keys, backspaces, corr_episodes,
-            n_iki, sum_iki, sumsq_iki, micro_pauses,
-            kb_active,
-            path_px, disp_px, gesture_s, gestures,
-            dir_changes, clicks,
-            created_at
-        ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
-        """,
+    inserted = conn.insert_ignore(
+        "windows_5s",
+        ["user_id", "os_type", "window_start", "keys", "backspaces", "corr_episodes",
+         "n_iki", "sum_iki", "sumsq_iki", "micro_pauses", "kb_active",
+         "path_px", "disp_px", "gesture_s", "gestures", "dir_changes", "clicks", "created_at"],
         rows,
     )
     conn.commit()
-    inserted = conn.total_changes - before
     conn.close()
     return {"status": "success", "received": len(rows), "inserted": inserted}
 
@@ -319,13 +308,26 @@ def _classify_stage(raw: str) -> Optional[str]:
             return name
     return None
 
+_PT_MONTHS = {"janeiro": 1, "fevereiro": 2, "março": 3, "marco": 3, "abril": 4, "maio": 5, "junho": 6,
+              "julho": 7, "agosto": 8, "setembro": 9, "outubro": 10, "novembro": 11, "dezembro": 12,
+              "jan": 1, "fev": 2, "mar": 3, "abr": 4, "mai": 5, "jun": 6, "jul": 7, "ago": 8,
+              "set": 9, "out": 10, "nov": 11, "dez": 12}
+
+def _normalize_pt(txt: str) -> str:
+    """'23 de novembro de 2026 às 01:30' -> '23 11 2026 01:30'."""
+    s = txt.lower().replace(",", " ")
+    s = re.sub(r"\b(de|às|as)\b", " ", s)
+    names = "|".join(sorted(_PT_MONTHS, key=len, reverse=True))
+    s = re.sub(r"\b(" + names + r")\.?(?=\s|$)", lambda m: str(_PT_MONTHS[m.group(1)]), s)
+    return re.sub(r"\s+", " ", s).strip()
+
 def _parse_dt(txt: str) -> Optional[pd.Timestamp]:
     txt = txt.strip()
     try:
         ts = pd.Timestamp(datetime.fromisoformat(txt.replace("Z", "+00:00")))
     except Exception:
         try:
-            ts = pd.to_datetime(txt, dayfirst=True)
+            ts = pd.to_datetime(_normalize_pt(txt), dayfirst=True)
         except Exception:
             return None
     if pd.isna(ts):
@@ -359,7 +361,6 @@ def _minutes(iv) -> float:
     return sum((b - a).total_seconds() for a, b in iv) / 60.0
 
 def _numbers(txt: str) -> list:
-    import re
     return [float(x.replace(",", ".")) for x in re.findall(r"-?\d+(?:[.,]\d+)?", txt or "")]
 
 @app.post("/api/biometrics/apple-watch-raw")
@@ -407,6 +408,25 @@ def ingest_aw_raw(p: AppleWatchRawPayload, _: None = Depends(verify_token)):
     return {"status": "success", "date": date_str, "sleep_min": {**mins, "total": total},
             "hrv_sdnn_ms": hrv, "hrv_leituras": len(hrv_list), "resting_hr": rhr,
             "linhas_sono_lidas": parsed, "fases_desconhecidas": sorted(unknown)}
+
+@app.post("/api/biometrics/apple-watch-text")
+async def ingest_aw_text(request: Request, user_id: str, token: Optional[str] = None, date: Optional[str] = None):
+    """Versão para o atalho mais simples: o corpo do pedido é só o texto.
+    Linhas "Fase|início|fim" = sono; "HRV|valor" = HRV; "FC|valor" = frequência cardíaca em repouso."""
+    _check_token(token)
+    text = (await request.body()).decode("utf-8", errors="ignore")[:300_000]
+    sleep, hrv, fc = [], [], []
+    for line in text.splitlines():
+        low = line.strip().lower()
+        if low.startswith("hrv|"):
+            hrv.append(line.split("|", 1)[1])
+        elif low.startswith(("fc|", "rhr|")):
+            fc.append(line.split("|", 1)[1])
+        else:
+            sleep.append(line)
+    payload = AppleWatchRawPayload(user_id=user_id, sleep_lines="\n".join(sleep),
+                                   hrv_values="\n".join(hrv), resting_hr="\n".join(fc), date=date)
+    return ingest_aw_raw(payload, None)
 
 @app.post("/api/biometrics/whoop")
 def ingest_whoop(p: WhoopPayload, _: None = Depends(verify_token)):
@@ -569,9 +589,9 @@ def download_xlsx(token: Optional[str] = None):
 
     conn = get_conn()
     blocks = build_dataset(conn)
-    windows = pd.read_sql_query("SELECT * FROM windows_5s", conn)
-    bio = pd.read_sql_query("SELECT * FROM daily_biometrics", conn)
-    labels = pd.read_sql_query("SELECT * FROM ground_truth_labels", conn)
+    windows = read_df(conn, "SELECT * FROM windows_5s")
+    bio = read_df(conn, "SELECT * FROM daily_biometrics")
+    labels = read_df(conn, "SELECT * FROM ground_truth_labels")
     conn.close()
 
     with pd.ExcelWriter(XLSX_FILE, engine="openpyxl") as writer:
@@ -597,7 +617,7 @@ def _labels_local(conn, user_id: Optional[str] = None) -> pd.DataFrame:
     q, params = "SELECT * FROM ground_truth_labels", ()
     if user_id:
         q, params = q + " WHERE user_id = ?", (user_id,)
-    df = pd.read_sql_query(q, conn, params=params)
+    df = read_df(conn, q, params)
     if df.empty:
         return df.assign(local_date=[], local_min=[], local_time=[])
     df["ts"] = pd.to_datetime(df["timestamp"], utc=True, errors="coerce", format="ISO8601")
@@ -647,8 +667,8 @@ def explore_day(user_id: str, date: str, token: Optional[str] = None):
     blocks = blocks[(blocks["user_id"] == user_id) & (blocks["local_date"] == date)]
     labels = _labels_local(conn, user_id)
     labels = labels[labels["local_date"] == date].sort_values("local_min")
-    bio = pd.read_sql_query(
-        "SELECT * FROM daily_biometrics WHERE user_id = ? AND recorded_date = ?", conn, params=(user_id, date)
+    bio = read_df(
+        conn, "SELECT * FROM daily_biometrics WHERE user_id = ? AND recorded_date = ?", (user_id, date)
     )
     conn.close()
     return {
